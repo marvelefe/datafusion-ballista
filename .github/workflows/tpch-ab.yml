@@ -107,6 +107,7 @@ jobs:
         env:
           DATA_DIR: ${{ runner.temp }}/tpch-data
           RESULTS_DIR: ${{ runner.temp }}/results
+          RESULTS_ROUNDS: ${{ inputs.rounds }}
         run: |
           set -euo pipefail
           mkdir -p "$RESULTS_DIR"
@@ -148,8 +149,6 @@ jobs:
               echo "::endgroup::"
             done
           done
-        env:
-          RESULTS_ROUNDS: ${{ inputs.rounds }}
 
       - name: Summarise per-query timings
         if: always()
