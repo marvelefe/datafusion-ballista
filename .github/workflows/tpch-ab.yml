@@ -51,6 +51,10 @@ jobs:
     container:
       image: amd64/rust
     timeout-minutes: 240
+    defaults:
+      run:
+        # The container's default shell is sh, which has no pipefail or brace expansion.
+        shell: bash
     steps:
       - uses: actions/checkout@v7.0.1
         with:
