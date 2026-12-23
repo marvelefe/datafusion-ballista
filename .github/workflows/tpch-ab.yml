@@ -1,0 +1,199 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: TPC-H A/B (base vs head)
+
+permissions:
+  contents: read
+
+# Manual only. Builds a base ref and the checked-out head, then runs the TPC-H
+# suite against each cluster in alternating rounds on the same runner, so both
+# sides see the same machine. Every run is checked with --verify.
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Apache Ballista commit or branch to compare the head against.
+        required: true
+        default: "fe1db42d3699dbc6b98dfa4a0848139649abd82a"
+        type: string
+      scale_factor:
+        description: TPC-H scale factor.
+        required: true
+        default: "10"
+        type: choice
+        options: ["1", "10"]
+      rounds:
+        description: Alternating base/head rounds. Each round runs all queries once per side.
+        required: true
+        default: "3"
+        type: choice
+        options: ["1", "2", "3", "4"]
+
+jobs:
+  ab:
+    name: TPC-H SF${{ inputs.scale_factor }} base ${{ inputs.base_ref }} vs head
+    runs-on: ubuntu-latest
+    container:
+      image: amd64/rust
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: apache/datafusion-ballista
+          ref: ${{ inputs.base_ref }}
+          path: base
+          fetch-depth: 1
+
+      - name: Setup toolchain and build head binaries
+        uses: ./.github/actions/setup-benchmark-builder
+        with:
+          shared-key: tpch-ab
+
+      - name: Keep head binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin-head"
+          cp target/tpch-ci/{ballista-scheduler,ballista-executor,tpch} "$RUNNER_TEMP/bin-head/"
+
+      - name: Build base binaries
+        # Shares the head's target directory: dependencies are reused, and the
+        # workspace crates are rebuilt from the base sources.
+        working-directory: base
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          cargo build --profile tpch-ci --locked \
+            -p ballista-scheduler \
+            -p ballista-executor \
+            -p ballista-benchmarks
+          mkdir -p "$RUNNER_TEMP/bin-base"
+          cp "$CARGO_TARGET_DIR"/tpch-ci/{ballista-scheduler,ballista-executor,tpch} "$RUNNER_TEMP/bin-base/"
+
+      - name: Install tpchgen-cli
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
+        with:
+          tool: tpchgen-cli@2.0.2
+
+      - name: Generate TPC-H data
+        run: |
+          mkdir -p "$RUNNER_TEMP/tpch-data"
+          tpchgen-cli \
+            --scale-factor "${{ inputs.scale_factor }}" \
+            --parts 16 \
+            --format=parquet \
+            --output-dir "$RUNNER_TEMP/tpch-data"
+
+      - name: Run alternating base and head rounds
+        # Each side runs its own cluster on its own binaries. The cluster
+        # script's default ports are reused, so the sides run one at a time.
+        env:
+          DATA_DIR: ${{ runner.temp }}/tpch-data
+          RESULTS_DIR: ${{ runner.temp }}/results
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULTS_DIR"
+
+          run_side() {
+            local side=$1 round=$2
+            local bin_dir="$RUNNER_TEMP/bin-$side"
+            local cluster_dir="$RUNNER_TEMP/cluster-$side"
+            local out="$RESULTS_DIR/$side-round$round"
+            mkdir -p "$cluster_dir" "$out"
+
+            export BALLISTA_BIN_DIR="$bin_dir"
+            export CLUSTER_DIR="$cluster_dir"
+            export EXECUTOR_MEMORY=2GB
+            ci/scripts/ballista_cluster.sh start
+
+            for q in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18 19 20 21 22; do
+              "$bin_dir/tpch" benchmark ballista \
+                --host 127.0.0.1 --port 50050 \
+                --query "$q" \
+                --path "$DATA_DIR" \
+                --format parquet \
+                --partitions 16 \
+                --iterations 1 \
+                --verify \
+                -c datafusion.optimizer.prefer_hash_join=false \
+                -c ballista.planner.adaptive.enabled=false \
+                > "$out/q$q.txt" 2>&1 || true
+            done
+
+            ci/scripts/ballista_cluster.sh stop || true
+          }
+
+          for round in $(seq 1 "$RESULTS_ROUNDS"); do
+            if (( round % 2 == 1 )); then order="base head"; else order="head base"; fi
+            for side in $order; do
+              echo "::group::round $round, $side"
+              run_side "$side" "$round"
+              echo "::endgroup::"
+            done
+          done
+        env:
+          RESULTS_ROUNDS: ${{ inputs.rounds }}
+
+      - name: Summarise per-query timings
+        if: always()
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/results
+        run: |
+          set -euo pipefail
+          {
+            echo "## TPC-H SF${{ inputs.scale_factor }}: base vs head"
+            echo
+            echo "Base: \`${{ inputs.base_ref }}\`, head: \`${GITHUB_SHA}\`. Adaptive planning off, 16 partitions, \`--verify\` on. Times are the mean of every run of a query, in seconds."
+            echo
+            echo "| Query | Base | Head | Change |"
+            echo "|---|---|---|---|"
+          } > summary.md
+
+          for q in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 17 18 19 20 21 22; do
+            for side in base head; do
+              grep -ho "Query $q iteration [0-9]* took [0-9.]*" "$RESULTS_DIR"/$side-round*/q$q.txt 2>/dev/null \
+                | awk -v s="$side" '{t=$NF; sum[s]+=t; n[s]++} END {printf "%.3f %d\n", (n[s] ? sum[s]/n[s] : 0), n[s]+0}' \
+                > "$RUNNER_TEMP/$side-q$q"
+            done
+            read -r base_avg base_n < "$RUNNER_TEMP/base-q$q"
+            read -r head_avg head_n < "$RUNNER_TEMP/head-q$q"
+            if [ "$base_n" -eq 0 ] || [ "$head_n" -eq 0 ]; then
+              echo "| Q$q | ${base_avg} (n=$base_n) | ${head_avg} (n=$head_n) | not run |" >> summary.md
+            else
+              awk -v q="$q" -v b="$base_avg" -v h="$head_avg" -v bn="$base_n" -v hn="$head_n" \
+                'BEGIN {printf "| Q%s | %.3f (n=%d) | %.3f (n=%d) | %+.1f%% |\n", q, b, bn, h, hn, (h-b)/b*100}' >> summary.md
+            fi
+          done
+
+          grep -l "failed\|panicked\|Error" "$RESULTS_DIR"/*/q*.txt 2>/dev/null > failures.txt || true
+          if [ -s failures.txt ]; then
+            { echo; echo "### Failing runs"; sed 's|.*/||' failures.txt | sed 's/^/- /'; } >> summary.md
+          fi
+
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tpch-ab-sf${{ inputs.scale_factor }}-results
+          retention-days: 30
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
